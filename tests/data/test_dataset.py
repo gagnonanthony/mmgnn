@@ -14,6 +14,7 @@ from mmgnn.data.dataset import (
     build_node_features,
     create_pyg_data,
     find_matrix_file,
+    index_matrix_files,
     gather_edge_attributes,
     load_dataset,
     matrix_to_edge_index,
@@ -222,6 +223,12 @@ class TestFindMatrixFile:
         with pytest.raises(FileNotFoundError, match="No .npy file"):
             find_matrix_file(tmp_path, subject_id, "fa")
 
+    def test_metric_matches_inside_longer_token(self, tmp_path: Path):
+        subject_id = SUBJECT_IDS[0]
+        path = tmp_path / f"{subject_id}_stat-pearsoncorrelation.npy"
+        np.save(path, sym_matrix(seed=2))
+        assert find_matrix_file(tmp_path, subject_id, "pearson") == path
+
     def test_missing_raises(self, tmp_path: Path):
         with pytest.raises(FileNotFoundError, match="No .npy file"):
             find_matrix_file(tmp_path, SUBJECT_IDS[0], "fa")
@@ -232,6 +239,60 @@ class TestFindMatrixFile:
         np.save(tmp_path / f"{subject_id}_run-02_stat-fa.npy", sym_matrix(seed=4))
         with pytest.raises(ValueError, match="Ambiguous matrix files"):
             find_matrix_file(tmp_path, subject_id, "fa")
+
+
+class TestIndexMatrixFiles:
+    def test_indexes_subjects_and_ignores_decoys(self, tmp_path: Path):
+        metric = "tot_commit_weights"
+        expected = {}
+        for seed, subject_id in enumerate(SUBJECT_IDS):
+            path = tmp_path / f"{subject_id}_seg-BrainnetomeChild_stat-{metric}.npy"
+            np.save(path, sym_matrix(seed=seed))
+            expected[(subject_id, metric)] = path
+
+        np.save(tmp_path / "sub-999_stat-tot_commit_weights.npy", sym_matrix(seed=10))
+        np.save(tmp_path / f"{SUBJECT_IDS[0]}_stat-nufo.npy", sym_matrix(seed=11))
+        np.save(tmp_path / f"{SUBJECT_IDS[0]}_stat-afd.npy", sym_matrix(seed=12))
+
+        found = index_matrix_files(tmp_path, SUBJECT_IDS, [metric])
+        assert found == expected
+
+    def test_afd_total_does_not_match_afd(self, tmp_path: Path):
+        subject_id = SUBJECT_IDS[0]
+        np.save(tmp_path / f"{subject_id}_stat-afd.npy", sym_matrix(seed=2))
+        found = index_matrix_files(tmp_path, [subject_id], ["afd_total"])
+        assert (subject_id, "afd_total") not in found
+
+    def test_metric_matches_inside_longer_token(self, tmp_path: Path):
+        subject_id = SUBJECT_IDS[0]
+        path = tmp_path / f"{subject_id}_stat-pearsoncorrelation_relmat.npy"
+        np.save(path, sym_matrix(seed=8))
+        found = index_matrix_files(tmp_path, [subject_id], ["pearson"])
+        assert found[(subject_id, "pearson")] == path
+
+    def test_metric_matches_anywhere_in_filename(self, tmp_path: Path):
+        subject_id = SUBJECT_IDS[0]
+        path = tmp_path / f"{subject_id}_stat-pearsoncorrelation_relmat.npy"
+        np.save(path, sym_matrix(seed=5))
+        np.save(tmp_path / "sub-999_stat-other.npy", sym_matrix(seed=6))
+
+        found = index_matrix_files(tmp_path, [subject_id], ["relmat", "pearsoncorrelation"])
+        assert found[(subject_id, "relmat")] == path
+        assert found[(subject_id, "pearsoncorrelation")] == path
+
+    def test_subject_id_matches_when_not_the_prefix(self, tmp_path: Path):
+        subject_id = SUBJECT_IDS[0]
+        path = tmp_path / f"atlas-{subject_id}_stat-fa.npy"
+        np.save(path, sym_matrix(seed=7))
+        found = index_matrix_files(tmp_path, [subject_id], ["fa"])
+        assert found[(subject_id, "fa")] == path
+
+    def test_ambiguous_pair_raises(self, tmp_path: Path):
+        subject_id = SUBJECT_IDS[0]
+        np.save(tmp_path / f"{subject_id}_run-01_stat-fa.npy", sym_matrix(seed=3))
+        np.save(tmp_path / f"{subject_id}_run-02_stat-fa.npy", sym_matrix(seed=4))
+        with pytest.raises(ValueError, match="Ambiguous matrix files"):
+            index_matrix_files(tmp_path, [subject_id], ["fa"])
 
 
 # ---------------------------------------------------------------------------
@@ -373,6 +434,30 @@ class TestCreatePygData:
         assert data.edge_attr.shape[1] == 3
         assert data.subject_id == subject_id
 
+    def test_explicit_paths_skip_folder_lookup(self, tmp_path: Path):
+        subject_id = SUBJECT_IDS[0]
+        fa_path = tmp_path / "fa.npy"
+        md_path = tmp_path / "md.npy"
+        fc_path = tmp_path / "fc.npy"
+        np.save(fa_path, sym_matrix(seed=31))
+        np.save(md_path, sym_matrix(seed=32))
+        np.save(fc_path, sym_matrix(seed=33))
+
+        data = create_pyg_data(
+            dmri_path="missing-dmri-folder",
+            primary_dmri_key="fa",
+            fc_path="missing-fc-folder",
+            fc_metric="pearsoncorrelation",
+            edge_attributes=["fa", "md"],
+            subject_id=subject_id,
+            threshold=0.0,
+            dmri_files={"fa": fa_path, "md": md_path},
+            fc_file=fc_path,
+        )
+        assert data.subject_id == subject_id
+        assert data.num_nodes == NUM_NODES
+        assert data.edge_attr.shape[1] == 3
+
 
 # ---------------------------------------------------------------------------
 # BrainGraphDataset + save/load
@@ -396,9 +481,9 @@ class TestBrainGraphDataset:
         assert len(dataset) == 2
         assert "volume" in dataset.node_feature_indices
         assert "degree" not in dataset.node_feature_indices
-        assert set(dataset.edge_attribute_indices) == {"fa", "md", "fc"}
+        assert set(dataset.edge_attribute_indices) == {"fa", "md", "pearsoncorrelation"}
         assert dataset.edge_attribute_indices["fa"] < dataset.edge_attribute_indices["md"]
-        assert dataset.edge_attribute_indices["fc"] == 2
+        assert dataset.edge_attribute_indices["pearsoncorrelation"] == 2
 
         graph = dataset[0]
         assert graph.x.shape == (NUM_NODES, 1)
@@ -419,13 +504,35 @@ class TestBrainGraphDataset:
                 edge_attributes=[],
             )
 
-    def test_subject_failure_does_not_save_partial_dataset(self, brain_graph_fixture):
+    def test_missing_subject_is_skipped(self, brain_graph_fixture):
         root = Path(brain_graph_fixture["cache_dir"]).parent
         subjects_file = root / "subjects_with_missing.txt"
         subjects_file.write_text("\n".join([*SUBJECT_IDS, "sub-missing"]) + "\n", encoding="utf-8")
         cache_dir = root / "partial_cache"
 
-        with pytest.raises(FileNotFoundError, match="sub-missing"):
+        dataset = BrainGraphDataset(
+            subjects_file=str(subjects_file),
+            dmri_folder=str(brain_graph_fixture["dmri_folder"]),
+            fc_folder=str(brain_graph_fixture["fc_folder"]),
+            fc_metric="pearsoncorrelation",
+            anatomical_df=None,
+            primary_dmri_key=str(brain_graph_fixture["primary_dmri_key"]),
+            edge_attributes=list(brain_graph_fixture["edge_attributes"]),
+            threshold=0.0,
+            cache_dir=str(cache_dir),
+            num_workers=2,
+        )
+
+        assert len(dataset) == 2
+        assert {graph.subject_id for graph in dataset} == set(SUBJECT_IDS)
+
+    def test_all_subjects_missing_does_not_save_dataset(self, brain_graph_fixture):
+        root = Path(brain_graph_fixture["cache_dir"]).parent
+        subjects_file = root / "subjects_all_missing.txt"
+        subjects_file.write_text("sub-missing\n", encoding="utf-8")
+        cache_dir = root / "empty_cache"
+
+        with pytest.raises(FileNotFoundError, match="No subjects had both"):
             BrainGraphDataset(
                 subjects_file=str(subjects_file),
                 dmri_folder=str(brain_graph_fixture["dmri_folder"]),

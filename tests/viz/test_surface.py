@@ -9,6 +9,7 @@ import pytest
 
 matplotlib.use("Agg")
 
+from mmgnn.viz.custom_atlas import ResolvedAtlas
 from mmgnn.viz.surface import (
     _embedding_surface_path,
     build_group_node_embeddings,
@@ -82,11 +83,11 @@ class TestGroupAggregate:
 class TestEmbeddingSurfacePath:
     def test_file_suffix(self, tmp_path: Path):
         out = tmp_path / "map.png"
-        assert _embedding_surface_path(out, 2) == tmp_path / "map_dim002.png"
+        assert _embedding_surface_path(out, 2) == tmp_path / "map_dim03.png"
 
     def test_directory(self, tmp_path: Path):
         out = tmp_path / "maps"
-        assert _embedding_surface_path(out, 1) == out / "embedding_dim_001.png"
+        assert _embedding_surface_path(out, 1) == out / "embedding_dim_02.png"
         assert out.is_dir()
 
 
@@ -113,12 +114,13 @@ class TestPlotting:
                     output_path=tmp_path / "out.png",
                 )
 
-    def test_plot_node_embedding_surfaces(self, tmp_path: Path):
+    def test_builtin_cortical_atlas_skips_subcortical(self, tmp_path: Path):
         embeddings = np.ones((3, 2), dtype=np.float32)
         out = tmp_path / "surfaces"
         with (
             patch("yabplot.data.get_atlas_regions", return_value=["r0", "r1", "r2"]),
             patch("mmgnn.viz.surface.yab.plot_cortical") as plot_cortical,
+            patch("mmgnn.viz.surface.yab.plot_subcortical") as plot_subcortical,
         ):
             paths = plot_node_embedding_surfaces(
                 node_embeddings=embeddings,
@@ -129,5 +131,101 @@ class TestPlotting:
 
         assert len(paths) == 2
         assert plot_cortical.call_count == 2
+        plot_subcortical.assert_not_called()
         for path in paths:
             assert path.is_file()
+            assert "subcortical" not in path.name
+
+    def test_custom_meshes_plot_full_score_dict(self, tmp_path: Path):
+        atlas_dir = tmp_path / "atlas"
+        mesh_dir = atlas_dir / "yabplot" / "subcortical"
+        mesh_dir.mkdir(parents=True)
+        (mesh_dir / "Thalamus_L.vtk").write_bytes(b"vtk")
+        resolved = ResolvedAtlas(custom_atlas_dir=atlas_dir)
+        scores = np.array([1.0, 4.0, 9.0])
+        out = tmp_path / "dim.png"
+        with (
+            patch("mmgnn.viz.surface.resolve_atlas_argument", return_value=resolved) as resolve,
+            patch(
+                "mmgnn.viz.surface.parcellation_region_names",
+                return_value=["A", "B", "Thalamus_L"],
+            ),
+            patch("mmgnn.viz.surface.yab.plot_cortical") as plot_cortical,
+            patch("mmgnn.viz.surface.yab.plot_subcortical") as plot_subcortical,
+        ):
+            paths = plot_node_scores_surface(
+                node_scores=scores,
+                atlas=str(atlas_dir),
+                output_path=out,
+                title="scores",
+            )
+
+        resolve.assert_called_once_with(str(atlas_dir), mesh_subcortical=True)
+        expected = {"A": 1.0, "B": 4.0, "Thalamus_L": 9.0}
+        assert plot_cortical.call_args.kwargs["data"] == expected
+        assert plot_subcortical.call_args.kwargs["data"] == expected
+        assert plot_subcortical.call_args.kwargs["custom_atlas_path"] == str(mesh_dir)
+        assert plot_cortical.call_args.kwargs["vminmax"] == [1.0, 9.0]
+        assert plot_subcortical.call_args.kwargs["vminmax"] == [1.0, 9.0]
+        assert paths == [out, out.with_name("dim_subcortical.png")]
+        assert paths[1].is_file()
+
+    def test_brainnetome_sc_splits_scores(self, tmp_path: Path):
+        atlas_dir = tmp_path / "atlas"
+        cortical = atlas_dir / "yabplot" / "cortical"
+        cortical.mkdir(parents=True)
+        (cortical / "atlas.txt").write_text(
+            "1  CortexA  10  20  30  0\n2  CortexB  1  2  3  0\n",
+            encoding="utf-8",
+        )
+        resolved = ResolvedAtlas(custom_atlas_dir=atlas_dir)
+        scores = np.array([1.0, 2.0, 10.0, 20.0])
+        out = tmp_path / "map_dim01.png"
+        with (
+            patch("mmgnn.viz.surface.resolve_atlas_argument", return_value=resolved) as resolve,
+            patch(
+                "mmgnn.viz.surface.builtin_subcortical_region_names",
+                return_value=["mAmyg_L", "mAmyg_R"],
+            ) as subcortical_names,
+            patch("mmgnn.viz.surface.yab.plot_cortical") as plot_cortical,
+            patch("mmgnn.viz.surface.yab.plot_subcortical") as plot_subcortical,
+        ):
+            paths = plot_node_scores_surface(
+                node_scores=scores,
+                atlas=str(atlas_dir),
+                output_path=out,
+                subcortical_atlas="brainnetome_sc",
+            )
+
+        resolve.assert_called_once_with(str(atlas_dir), mesh_subcortical=False)
+        subcortical_names.assert_called_once_with("brainnetome_sc")
+        assert plot_cortical.call_args.kwargs["data"] == {"CortexA": 1.0, "CortexB": 2.0}
+        assert plot_cortical.call_args.kwargs["custom_atlas_path"] == str(cortical)
+        assert plot_subcortical.call_args.kwargs["atlas"] == "brainnetome_sc"
+        assert "custom_atlas_path" not in plot_subcortical.call_args.kwargs
+        assert plot_subcortical.call_args.kwargs["data"] == {"mAmyg_L": 10.0, "mAmyg_R": 20.0}
+        assert plot_cortical.call_args.kwargs["vminmax"] == [1.0, 20.0]
+        assert plot_subcortical.call_args.kwargs["vminmax"] == [1.0, 20.0]
+        assert paths == [out, out.with_name("map_dim01_subcortical.png")]
+        assert paths[1].is_file()
+
+    def test_brainnetome_length_mismatch(self, tmp_path: Path):
+        atlas_dir = tmp_path / "atlas"
+        cortical = atlas_dir / "yabplot" / "cortical"
+        cortical.mkdir(parents=True)
+        (cortical / "atlas.txt").write_text("1  CortexA  1  2  3  0\n", encoding="utf-8")
+        resolved = ResolvedAtlas(custom_atlas_dir=atlas_dir)
+        with (
+            patch("mmgnn.viz.surface.resolve_atlas_argument", return_value=resolved),
+            patch(
+                "mmgnn.viz.surface.builtin_subcortical_region_names",
+                return_value=["mAmyg_L", "mAmyg_R"],
+            ),
+            pytest.raises(ValueError, match=r"plus brainnetome_sc regions \(2\)"),
+        ):
+            plot_node_scores_surface(
+                node_scores=np.array([1.0, 2.0]),
+                atlas=str(atlas_dir),
+                output_path=tmp_path / "out.png",
+                subcortical_atlas="brainnetome_sc",
+            )

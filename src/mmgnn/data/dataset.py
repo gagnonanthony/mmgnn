@@ -11,10 +11,11 @@ Based on cs224w-brain-graphs preprocessing approach.
 
 import hashlib
 import json
-import re
+import logging
+import os
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-import logging
 
 import numpy as np
 import pandas as pd
@@ -23,44 +24,85 @@ from torch_geometric.data import Data, InMemoryDataset
 from tqdm import tqdm
 
 
-def _stem_contains_tag(stem: str, tag: str) -> bool:
-    """Return True if ``tag`` appears in ``stem`` with non-alphanumeric boundaries."""
-    if not tag:
-        return False
-    pattern = rf"(?<![A-Za-z0-9]){re.escape(tag)}(?![A-Za-z0-9])"
-    return re.search(pattern, stem) is not None
+def _raise_ambiguous(directory: Path, subject_id: str, metric: str, paths: list[Path]) -> None:
+    ordered = sorted(paths, key=lambda path: path.name)
+    preview = ", ".join(path.name for path in ordered[:5])
+    suffix = "..." if len(ordered) > 5 else ""
+    raise ValueError(
+        f"Ambiguous matrix files in {directory} for subject_id={subject_id!r} "
+        f"metric={metric!r}: {preview}{suffix}"
+    )
 
 
-def find_matrix_file(folder: Path | str, subject_id: str, metric: str) -> Path:
-    """Return the unique ``*.npy`` in ``folder`` matching subject id and metric tag.
+def _subjects_in_filename(name: str, subjects: set[str]) -> list[str]:
+    """Return requested subject ids contained in ``name``.
 
-    Matching is delimiter-aware so short metrics like ``fa`` do not match ``afd``.
+    The token before the first ``_`` is the subject id in the usual filenames.
+    Any other name is searched with a plain substring check.
+    """
+    prefix = name.split("_", 1)[0]
+    if prefix in subjects:
+        return [prefix]
+    return [subject_id for subject_id in subjects if subject_id in name]
+
+
+def index_matrix_files(
+    folder: Path | str,
+    subject_ids: Iterable[str],
+    metrics: Iterable[str],
+) -> dict[tuple[str, str], Path]:
+    """Map each found ``(subject_id, metric)`` pair to its unique ``*.npy``.
+
+    The directory is scanned once. A file matches when its name contains the
+    subject id and the metric, wherever those strings sit in the filename.
+    Subjects with no file are omitted.
     """
     directory = Path(folder)
     if not directory.is_dir():
         raise FileNotFoundError(f"Matrix folder not found: {directory}")
+
+    subjects = set(subject_ids)
+    metric_names = set(metrics)
+    if "" in subjects or "" in metric_names:
+        raise ValueError("subject ids and metrics must be non-empty")
+
+    matches: dict[tuple[str, str], list[Path]] = {}
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            name = entry.name
+            if not name.endswith(".npy") or not entry.is_file():
+                continue
+            matched_metrics = [metric for metric in metric_names if metric in name]
+            if not matched_metrics:
+                continue
+            matched_subjects = _subjects_in_filename(name, subjects)
+            if not matched_subjects:
+                continue
+            path = directory / name
+            for subject_id in matched_subjects:
+                for metric in matched_metrics:
+                    matches.setdefault((subject_id, metric), []).append(path)
+
+    for (subject_id, metric), paths in sorted(matches.items()):
+        if len(paths) > 1:
+            _raise_ambiguous(directory, subject_id, metric, paths)
+
+    return {key: paths[0] for key, paths in matches.items()}
+
+
+def find_matrix_file(folder: Path | str, subject_id: str, metric: str) -> Path:
+    """Return the unique ``*.npy`` in ``folder`` whose name contains both tags."""
     if not subject_id:
         raise ValueError("subject_id is required to resolve matrix files")
     if not metric:
         raise ValueError("metric is required to resolve matrix files")
-
-    matches = [
-        path
-        for path in sorted(directory.glob("*.npy"))
-        if _stem_contains_tag(path.stem, subject_id) and _stem_contains_tag(path.stem, metric)
-    ]
-    if not matches:
+    directory = Path(folder)
+    try:
+        return index_matrix_files(directory, [subject_id], [metric])[(subject_id, metric)]
+    except KeyError as error:
         raise FileNotFoundError(
             f"No .npy file in {directory} matched subject_id={subject_id!r} and metric={metric!r}"
-        )
-    if len(matches) > 1:
-        preview = ", ".join(str(path.name) for path in matches[:5])
-        suffix = "..." if len(matches) > 5 else ""
-        raise ValueError(
-            f"Ambiguous matrix files in {directory} for subject_id={subject_id!r} "
-            f"metric={metric!r}: {preview}{suffix}"
-        )
-    return matches[0]
+        ) from error
 
 
 def build_node_features(
@@ -82,7 +124,7 @@ def build_node_features(
             features = features.reshape(-1, 1)
         if features.shape[0] != num_nodes:
             raise ValueError(
-                f"anatomical_features has {features.shape[0]} rows but graph has {num_nodes} nodes"
+                f"anatomical_features has {features.shape[0]} elements but graph has {num_nodes} nodes"
             )
     else:
         features = np.ones((num_nodes, 1), dtype=np.float32)
@@ -229,6 +271,8 @@ def create_pyg_data(
     density: float | None = None,
     top_k: int | None = None,
     log_transform: bool = False,
+    dmri_files: dict[str, Path] | None = None,
+    fc_file: Path | None = None,
 ) -> Data:
     """
     Create PyTorch Geometric Data object from brain connectivity data.
@@ -239,6 +283,7 @@ def create_pyg_data(
 
     Matrix files are resolved by matching ``subject_id`` and each metric tag inside
     filenames under ``dmri_path`` / ``fc_path`` (segmentation naming is not hardcoded).
+    Pass ``dmri_files`` and ``fc_file`` to load pre-resolved paths instead.
     
     Args:
         dmri_path: Folder containing subject diffusion matrices (``*.npy``).
@@ -253,6 +298,8 @@ def create_pyg_data(
         density: Target graph density (overrides threshold)
         top_k: Keep top-K edges per node (overrides density and threshold)
         log_transform: Whether to apply log transform to edge weights (optional)
+        dmri_files: Pre-resolved dMRI paths keyed by metric. Skips folder scans when set.
+        fc_file: Pre-resolved functional connectivity matrix. Skips the folder scan when set.
         
     Returns:
         PyTorch Geometric Data object
@@ -267,7 +314,14 @@ def create_pyg_data(
     dmri_matrices = {}
     expected_shape = None
     for key in edge_attributes:
-        mat = np.load(find_matrix_file(dmri_path, subject_id, key))
+        if dmri_files is not None:
+            matrix_path = dmri_files[key]
+        else:
+            matrix_path = find_matrix_file(dmri_path, subject_id, key)
+        try:
+            mat = np.load(matrix_path)
+        except Exception as e:
+            raise ValueError(f"Error loading dMRI matrix '{key}' from {matrix_path}: {e}") from e
 
         if expected_shape is None:
             expected_shape = mat.shape
@@ -303,16 +357,26 @@ def create_pyg_data(
     sc_attr_dict = {key: matrix for key, matrix in dmri_matrices.items()}
     dmri_edge_attr = gather_edge_attributes(edge_index, sc_attr_dict) if sc_attr_dict else None
 
-    functional_connectivity = np.load(find_matrix_file(fc_path, subject_id, fc_metric))
-    fc_edge_attr = gather_edge_attributes(edge_index, {"fc": functional_connectivity})
+    if fc_file is not None:
+        fc_matrix_path = fc_file
+    else:
+        fc_matrix_path = find_matrix_file(fc_path, subject_id, fc_metric)
+    try:
+        functional_connectivity = np.load(fc_matrix_path)
+    except Exception as e:
+        raise ValueError(f"Error loading FC matrix from {fc_matrix_path}: {e}") from e
+    fc_edge_attr = gather_edge_attributes(edge_index, {fc_metric: functional_connectivity})
 
     combined_edge_attrs = [attr for attr in [dmri_edge_attr, fc_edge_attr] if attr is not None]
     edge_attr = torch.cat(combined_edge_attrs, dim=1) if combined_edge_attrs else None
 
-    x = torch.tensor(
-        build_node_features(num_nodes, anatomical_features=anatomical_features),
-        dtype=torch.float32,
-    )
+    try:
+        x = torch.tensor(
+            build_node_features(num_nodes, anatomical_features=anatomical_features),
+            dtype=torch.float32,
+        )
+    except Exception as e:
+        raise ValueError(f"Error building node features for {subject_id}: {e}") from e
 
     # Set target variable if provided
     if target is not None:
@@ -561,7 +625,7 @@ class BrainGraphDataset(InMemoryDataset):
             idx += 1
 
         # FC attributes are added after dMRI attributes
-        indices['fc'] = idx
+        indices[self.fc_metric] = idx
 
         return indices
 
@@ -594,6 +658,36 @@ class BrainGraphDataset(InMemoryDataset):
 
     def process(self):
         logging.info("Processing %d brain graphs...", len(self._subject_ids))
+        dmri_index = index_matrix_files(
+            self.dmri_folder,
+            self._subject_ids,
+            self.edge_attributes,
+        )
+        fc_index = index_matrix_files(
+            self.fc_folder,
+            self._subject_ids,
+            [self.fc_metric],
+        )
+        logging.info(
+            "Finished indexing matrix files (%d diffusion, %d functional)",
+            len(dmri_index),
+            len(fc_index),
+        )
+        kept_subject_ids = [
+            sid
+            for sid in self._subject_ids
+            if all((sid, key) in dmri_index for key in self.edge_attributes)
+            and (sid, self.fc_metric) in fc_index
+        ]
+        skipped_subject_ids = [sid for sid in self._subject_ids if sid not in set(kept_subject_ids)]
+        if skipped_subject_ids:
+            logging.warning(
+                "Skipping %d subjects with missing matrix files: %s",
+                len(skipped_subject_ids),
+                ", ".join(skipped_subject_ids),
+            )
+        if not kept_subject_ids:
+            raise FileNotFoundError("No subjects had both diffusion and functional matrices")
 
         def load_single(args):
             sid, dmri_path, fc_path = args
@@ -652,13 +746,15 @@ class BrainGraphDataset(InMemoryDataset):
                 top_k=self.top_k,
                 log_transform=self.log_transform,
                 fc_metric=self.fc_metric,
+                dmri_files={key: dmri_index[(sid, key)] for key in self.edge_attributes},
+                fc_file=fc_index[(sid, self.fc_metric)],
             )
 
         data_list = []
         logging.info("Using %d workers for parallel processing", self.num_workers)
 
         with ThreadPoolExecutor(max_workers=self.num_workers) as executor:
-            jobs = [(sid, self.dmri_folder, self.fc_folder) for sid in self._subject_ids]
+            jobs = [(sid, self.dmri_folder, self.fc_folder) for sid in kept_subject_ids]
             futures = [executor.submit(load_single, args) for args in jobs]
             for future in tqdm(as_completed(futures), total=len(futures), desc="Processing brain graphs"):
                 data_list.append(future.result())

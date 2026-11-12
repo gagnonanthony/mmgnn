@@ -7,6 +7,7 @@ and delegate to these functions.
 
 from pathlib import Path
 from typing import Any, Mapping
+import logging
 
 import torch
 from torch_geometric.data import Data
@@ -99,7 +100,8 @@ def select_graphs(dataset: BrainGraphDataset, subject_ids: list[str]) -> list[Da
     if missing:
         preview = ", ".join(missing[:5])
         suffix = "..." if len(missing) > 5 else ""
-        raise ValueError(f"Subjects not found in dataset ({len(missing)}): {preview}{suffix}")
+        logging.warning(f"Subjects not found in dataset ({len(missing)}): {preview}{suffix}")
+        subject_ids = [subject_id for subject_id in subject_ids if subject_id in subject_to_index]
     return [dataset[subject_to_index[subject_id]].clone() for subject_id in subject_ids]
 
 

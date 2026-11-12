@@ -1,7 +1,7 @@
 """Unit tests for mmgnn.explain.utils."""
 
 from pathlib import Path
-
+import logging
 import pytest
 import torch
 
@@ -152,10 +152,10 @@ class TestSelectGraphs:
         assert [g.subject_id for g in selected] == ["sub-002", "sub-001"]
         assert selected[0] is not g2  # clone
 
-    def test_missing_subjects_raises(self):
+    def test_missing_subjects_are_ignored(self):
         dataset = FakeDataset([make_graph(subject_id="sub-001")])
-        with pytest.raises(ValueError, match="Subjects not found in dataset \\(2\\)"):
-            select_graphs(dataset, ["missing-a", "missing-b"])
+        selected = select_graphs(dataset, ["missing-a", "missing-b", "sub-001"])
+        assert [g.subject_id for g in selected] == ["sub-001"]
 
 
 # ---------------------------------------------------------------------------

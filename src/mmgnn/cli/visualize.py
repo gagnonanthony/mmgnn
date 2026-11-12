@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Visualize node embeddings on cortical surfaces."""
+"""Visualize node embeddings on cortical surfaces and subcortical structures."""
 
 import argparse
 import coloredlogs
@@ -19,7 +19,7 @@ LOGGER = logging.getLogger(__name__)
 
 def argparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Visualize node embeddings as cortical surface figures.",
+        description="Visualize node embeddings as cortical and subcortical figures.",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument(
@@ -46,10 +46,21 @@ def argparser() -> argparse.ArgumentParser:
         type=str,
         required=True,
         help=(
-            "Either a built-in yabplot atlas name (e.g. 'aparc', 'schaefer400') OR a "
-            "directory with fsLR atlas files (*.dlabel.nii + matching *.tsv). "
-            "Custom directories include cortical and subcortical regions (including "
-            "cerebellum and brainstem) in connectome node layout."
+            "Cortical atlas. Either a built-in yabplot name (e.g. 'aparc', 'schaefer400') "
+            "OR a directory with fsLR atlas files (*.dlabel.nii + matching *.tsv). "
+            "Custom directories may also include subcortical regions, which are meshed "
+            "and plotted unless --subcortical_atlas is set."
+        ),
+    )
+    parser.add_argument(
+        "--subcortical_atlas",
+        type=str,
+        default=None,
+        help=(
+            "Built-in yabplot subcortical atlas (e.g. 'brainnetome_sc'). "
+            "Node scores are then cortical regions followed by that atlas's regions. "
+            "When omitted, subcortical parcels in a custom atlas are meshed from the "
+            "CIFTI volume and plotted in TSV order."
         ),
     )
     parser.add_argument(
@@ -114,6 +125,7 @@ def main() -> None:
         atlas=str(args.atlas),
         output_path=output_path,
         title_prefix=title,
+        subcortical_atlas=args.subcortical_atlas,
     )
     LOGGER.info("Saved %d embedding surface figure(s) under %s", len(saved_paths), output_path)
 

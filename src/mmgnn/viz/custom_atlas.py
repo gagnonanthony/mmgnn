@@ -3,8 +3,8 @@ Custom atlas preparation for yabplot connectome visualization.
 
 yabplot's built-in ``plot_connectome`` supports cortical (``.csv`` + ``.txt``) or
 subcortical (``.vtk``) atlases, but not both at once. For fsLR ``.dlabel.nii``
-atlases we materialize cortical surface files and compute subcortical centroids
-from CIFTI voxel coordinates, then merge both into a single node layout.
+atlases we materialize cortical surface files, mesh non-cortical CIFTI parcels
+into ``.vtk`` files, and compute subcortical centroids for a single node layout.
 """
 
 from dataclasses import dataclass
@@ -39,45 +39,81 @@ class ResolvedAtlas:
             return {"atlas": self.builtin_name}
         raise ValueError("ResolvedAtlas must specify either builtin_name or custom_atlas_dir.")
 
+    def subcortical_plot_kwargs(self) -> dict[str, str] | None:
+        """Return ``plot_subcortical`` kwargs for meshed custom volume parcels."""
+        if self.custom_atlas_dir is None:
+            return None
+        mesh_dir = subcortical_atlas_dir(self.custom_atlas_dir)
+        if not any(mesh_dir.glob("*.vtk")):
+            return None
+        return {"custom_atlas_path": str(mesh_dir)}
+
 
 def cortical_atlas_dir(atlas_dir: Path) -> Path:
     """Return the yabplot cortical atlas directory for ``plot_cortical``."""
     return _cortical_output_dir(atlas_dir)
 
 
+def subcortical_atlas_dir(atlas_dir: Path) -> Path:
+    """Return the yabplot subcortical mesh directory for ``plot_subcortical``."""
+    return atlas_dir / "yabplot" / "subcortical"
+
+
 def get_parcellation_region_names(atlas: str) -> list[str]:
     """Return region names in the same order used for node score vectors."""
-    resolved = resolve_atlas_argument(atlas)
+    return parcellation_region_names(resolve_atlas_argument(atlas))
+
+
+def parcellation_region_names(resolved: ResolvedAtlas) -> list[str]:
+    """Return node-order region names for an already resolved atlas.
+
+    Custom directories use the full label TSV, cortical and subcortical together.
+    Built-in names are cortical regions only.
+    """
     if resolved.custom_atlas_dir is not None:
         dlabel_path = _find_dlabel_file(resolved.custom_atlas_dir)
         df = _read_label_tsv(_find_label_tsv(dlabel_path))
         return [_clean_region_name(str(label)) for label in df["label"]]
 
-    try:
-        from yabplot.data import get_atlas_regions
-    except ImportError as exc:  # pragma: no cover
-        raise ImportError("Atlas region lookup requires `yabplot` to be installed.") from exc
-
-    if resolved.builtin_name is None:
-        raise ValueError("Built-in atlas name is required.")
-    return get_atlas_regions(resolved.builtin_name, "cortical")
+    return _builtin_region_names(resolved.builtin_name, "cortical")
 
 
-def resolve_atlas_argument(atlas: str) -> ResolvedAtlas:
+def cortical_region_names(resolved: ResolvedAtlas) -> list[str]:
+    """Return cortical region names in cortical LUT order."""
+    if resolved.custom_atlas_dir is not None:
+        return _cortical_region_names_from_lut(cortical_atlas_dir(resolved.custom_atlas_dir))
+    return _builtin_region_names(resolved.builtin_name, "cortical")
+
+
+def builtin_subcortical_region_names(atlas: str) -> list[str]:
+    """Return built-in subcortical region names in yabplot array order."""
+    return _builtin_region_names(atlas, "subcortical")
+
+
+def resolve_atlas_argument(atlas: str, *, mesh_subcortical: bool = True) -> ResolvedAtlas:
     """Resolve the CLI ``--atlas`` argument for yabplot.
 
     - Directory path: prepare custom atlas artifacts and return the atlas root.
     - Otherwise: treat ``atlas`` as a built-in yabplot atlas name.
+
+    ``mesh_subcortical`` is ignored for built-in names. Set it to False when an
+    explicit built-in subcortical atlas will be used instead of custom meshes.
     """
     atlas_path = Path(atlas)
     if atlas_path.is_dir():
-        prepare_custom_atlas(atlas_path)
+        prepare_custom_atlas(atlas_path, mesh_subcortical=mesh_subcortical)
         return ResolvedAtlas(custom_atlas_dir=atlas_path)
     return ResolvedAtlas(builtin_name=atlas)
 
 
-def prepare_custom_atlas(atlas_dir: Path) -> Path:
-    """Create yabplot cortical atlas files from fsLR ``.dlabel.nii`` surface data."""
+def prepare_custom_atlas(atlas_dir: Path, *, mesh_subcortical: bool = True) -> Path:
+    """Create yabplot cortical files and, by default, subcortical meshes.
+
+    Cortical outputs are ``<atlas>/yabplot/cortical/*.csv`` and ``*.txt``.
+    Subcortical outputs are ``<atlas>/yabplot/subcortical/*.vtk``. Both are
+    skipped when newer than the ``.dlabel.nii`` and label TSV. A dlabel with no
+    volume parcels writes an empty subcortical LUT and no meshes.
+    """
     dlabel_path = _find_dlabel_file(atlas_dir)
     tsv_path = _find_label_tsv(dlabel_path)
     atlas_name = _atlas_name_from_dlabel(dlabel_path)
@@ -86,15 +122,21 @@ def prepare_custom_atlas(atlas_dir: Path) -> Path:
     cortical_dir.mkdir(parents=True, exist_ok=True)
     csv_path = cortical_dir / f"{atlas_name}.csv"
     lut_path = cortical_dir / f"{atlas_name}.txt"
+    subcortical_dir = subcortical_atlas_dir(atlas_dir)
 
     sources_mtime = max(dlabel_path.stat().st_mtime, tsv_path.stat().st_mtime)
-    if csv_path.exists() and lut_path.exists():
-        if min(csv_path.stat().st_mtime, lut_path.stat().st_mtime) >= sources_mtime:
-            return atlas_dir
+    if not _outputs_are_fresh([csv_path, lut_path], sources_mtime):
+        vertex_labels = _dlabel_to_yabplot_vertex_map(dlabel_path)
+        np.savetxt(csv_path, vertex_labels, fmt="%i")
+        _write_cortical_lut_from_tsv(tsv_path, vertex_labels, lut_path)
 
-    vertex_labels = _dlabel_to_yabplot_vertex_map(dlabel_path)
-    np.savetxt(csv_path, vertex_labels, fmt="%i")
-    _write_cortical_lut_from_tsv(tsv_path, vertex_labels, lut_path)
+    if mesh_subcortical and not _subcortical_outputs_fresh(subcortical_dir, sources_mtime):
+        _prepare_subcortical_meshes(
+            dlabel_path,
+            tsv_path,
+            _cortical_output_dir(atlas_dir),
+            subcortical_dir,
+        )
     return atlas_dir
 
 
@@ -146,6 +188,131 @@ def extract_combined_atlas(
 
     atlas_colors.update(cortical_colors)
     return centroids, region_names, atlas_colors
+
+
+def _builtin_region_names(atlas: str | None, category: str) -> list[str]:
+    try:
+        from yabplot.data import get_atlas_regions
+    except ImportError as exc:  # pragma: no cover
+        raise ImportError("Atlas region lookup requires `yabplot` to be installed.") from exc
+
+    if not atlas:
+        raise ValueError("Built-in atlas name is required.")
+    return get_atlas_regions(atlas, category)
+
+
+def _cortical_region_names_from_lut(cortical_dir: Path) -> list[str]:
+    txt_candidates = sorted(cortical_dir.glob("*.txt"))
+    if not txt_candidates:
+        raise FileNotFoundError(f"No cortical LUT .txt file found in {cortical_dir}")
+
+    names: list[str] = []
+    for line in txt_candidates[0].read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            names.append(parts[1])
+    if not names:
+        raise ValueError(f"Cortical LUT {txt_candidates[0]} did not contain region names.")
+    return names
+
+
+def _outputs_are_fresh(paths: list[Path], sources_mtime: float) -> bool:
+    if any(not path.exists() for path in paths):
+        return False
+    return min(path.stat().st_mtime for path in paths) >= sources_mtime
+
+
+def _subcortical_outputs_fresh(subcortical_dir: Path, sources_mtime: float) -> bool:
+    vtk_files = list(subcortical_dir.glob("*.vtk"))
+    if vtk_files:
+        return min(path.stat().st_mtime for path in vtk_files) >= sources_mtime
+    lut_path = subcortical_dir / "atlas_LUT.txt"
+    return lut_path.exists() and lut_path.stat().st_mtime >= sources_mtime
+
+
+def _prepare_subcortical_meshes(
+    dlabel_path: Path,
+    tsv_path: Path,
+    cortical_dir: Path,
+    subcortical_dir: Path,
+) -> None:
+    """Mesh non-cortical parcels into ``subcortical_dir`` as yabplot ``.vtk`` files."""
+    subcortical_dir.mkdir(parents=True, exist_ok=True)
+    for stale_mesh in subcortical_dir.glob("*.vtk"):
+        stale_mesh.unlink()
+    volume, affine = _subcortical_label_volume(dlabel_path)
+    labels_dict = _subcortical_labels_dict(tsv_path, _cortical_region_ids(cortical_dir))
+    lut_path = subcortical_dir / "atlas_LUT.txt"
+    if volume is None or affine is None or not labels_dict:
+        lut_path.write_text("", encoding="utf-8")
+        return
+
+    nii_path = subcortical_dir / "labels.nii.gz"
+    nib.Nifti1Image(np.asarray(volume), np.asarray(affine)).to_filename(str(nii_path))
+    try:
+        from yabplot import build_subcortical_atlas
+    except ImportError as exc:  # pragma: no cover
+        raise ImportError("Custom atlas support requires `yabplot` to be installed.") from exc
+    build_subcortical_atlas(str(nii_path), labels_dict, str(subcortical_dir))
+
+
+def _subcortical_labels_dict(tsv_path: Path, cortical_region_ids: set[int]) -> dict[int, str]:
+    df = _read_label_tsv(tsv_path)
+    labels: dict[int, str] = {}
+    for _, row in df.iterrows():
+        region_id = int(row["index"])
+        if region_id == 0 or region_id in cortical_region_ids:
+            continue
+        labels[region_id] = _clean_region_name(str(row["label"]))
+    return labels
+
+
+def _subcortical_label_volume(dlabel_path: Path) -> tuple[np.ndarray, np.ndarray] | tuple[None, None]:
+    """Scatter non-cortical CIFTI parcel ids into the atlas volume."""
+    img = nib.load(str(dlabel_path))
+    axis = img.header.get_axis(1)
+    volume_shape = getattr(axis, "volume_shape", None)
+    affine = getattr(axis, "affine", None)
+    if volume_shape is None or affine is None:
+        return None, None
+
+    data = np.asarray(img.dataobj[0], dtype=int)
+    volume = np.zeros(volume_shape, dtype=np.int32)
+    wrote = False
+    for structure_name, structure_slice, brain_model in axis.iter_structures():
+        wrote |= _scatter_structure_labels(
+            volume,
+            structure_name=structure_name,
+            labels=data[structure_slice],
+            voxels=np.asarray(brain_model.voxel),
+        )
+    if not wrote:
+        return None, None
+    return volume, np.asarray(affine)
+
+
+def _scatter_structure_labels(
+    volume: np.ndarray,
+    *,
+    structure_name: str,
+    labels: np.ndarray,
+    voxels: np.ndarray,
+) -> bool:
+    """Write parcel ids for one CIFTI structure. Cortical structures are skipped."""
+    if "CORTEX" in structure_name:
+        return False
+    if voxels.size == 0 or labels.size == 0:
+        return False
+
+    valid = np.all(voxels >= 0, axis=1)
+    shape = np.asarray(volume.shape)
+    valid &= np.all(voxels < shape, axis=1)
+    if not np.any(valid):
+        return False
+
+    ijk = voxels[valid]
+    volume[ijk[:, 0], ijk[:, 1], ijk[:, 2]] = np.asarray(labels)[valid]
+    return True
 
 
 def _cortical_region_ids(cortical_dir: Path) -> set[int]:

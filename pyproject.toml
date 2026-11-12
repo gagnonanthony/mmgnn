@@ -1,7 +1,7 @@
 [project]
 name = "mmgnn"
-version = "0.1.0"
-description = "Multimodal Graph Autoencoders for Brain Connectome Analysis"
+version = "0.1.0-dev.7"
+description = "Multimodal graph neural networks for brain connectivity analysis"
 readme = "README.md"
 authors = [
     { name = "Anthony Gagnon", email = "anthony.gagnon7@usherbrooke.ca" }

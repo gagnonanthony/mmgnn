@@ -2,7 +2,7 @@
 Connectome visualization utilities.
 
 This module loads node embeddings from inference outputs and renders cortical
-surface maps via yabplot.
+surface maps and subcortical structure maps via yabplot.
 """
 
 from pathlib import Path
@@ -14,7 +14,9 @@ import yabplot as yab
 
 from mmgnn.inference.embeddings import load_subject_node_embeddings
 from mmgnn.viz.custom_atlas import (
-    get_parcellation_region_names,
+    builtin_subcortical_region_names,
+    cortical_region_names,
+    parcellation_region_names,
     resolve_atlas_argument,
 )
 
@@ -52,9 +54,14 @@ def build_group_node_embeddings(
 
 def _embedding_surface_path(output_path: Path, dim: int) -> Path:
     if output_path.suffix.lower() in {".png", ".pdf", ".svg", ".jpg", ".jpeg"}:
-        return output_path.with_name(f"{output_path.stem}_dim{dim:03d}{output_path.suffix}")
+        return output_path.with_name(f"{output_path.stem}_dim{dim+1:02d}{output_path.suffix}")
     output_path.mkdir(parents=True, exist_ok=True)
-    return output_path / f"embedding_dim_{dim:03d}.png"
+    return output_path / f"embedding_dim_{dim+1:02d}.png"
+
+
+def _subcortical_companion_path(output_path: Path) -> Path:
+    suffix = output_path.suffix or ".png"
+    return output_path.with_name(f"{output_path.stem}_subcortical{suffix}")
 
 
 def plot_node_embedding_surfaces(
@@ -65,8 +72,9 @@ def plot_node_embedding_surfaces(
     title_prefix: str | None = None,
     views: list[str] | None = None,
     cmap: str = "viridis",
+    subcortical_atlas: str | None = None,
 ) -> list[Path]:
-    """Render one cortical surface figure per embedding dimension."""
+    """Render one cortical figure per embedding dimension, plus a subcortical figure when available."""
     if node_embeddings.ndim != 2:
         raise ValueError(f"node_embeddings must be 2D (num_nodes, dim); got shape {node_embeddings.shape}")
 
@@ -74,15 +82,17 @@ def plot_node_embedding_surfaces(
     for dim in range(node_embeddings.shape[1]):
         dim_path = _embedding_surface_path(output_path, dim)
         title = f"{title_prefix} (dim {dim})" if title_prefix else f"embedding dim {dim}"
-        plot_node_scores_surface(
-            node_scores=node_embeddings[:, dim],
-            atlas=atlas,
-            output_path=dim_path,
-            title=title,
-            views=views,
-            cmap=cmap,
+        saved_paths.extend(
+            plot_node_scores_surface(
+                node_scores=node_embeddings[:, dim],
+                atlas=atlas,
+                output_path=dim_path,
+                title=title,
+                views=views,
+                cmap=cmap,
+                subcortical_atlas=subcortical_atlas,
+            )
         )
-        saved_paths.append(dim_path)
     return saved_paths
 
 
@@ -112,33 +122,108 @@ def plot_node_scores_surface(
     title: str | None = None,
     views: list[str] | None = None,
     cmap: str = "viridis",
-) -> None:
-    """Render parcel-level node scores on the cortical surface with yabplot.
+    subcortical_atlas: str | None = None,
+) -> list[Path]:
+    """Render parcel-level node scores on the cortex and, when available, subcortical structures.
 
-    Uses ``yabplot.plot_cortical`` to paint each cortical vertex with its
-    parcellation score. Subcortical parcels are ignored on the surface mesh.
+    With ``subcortical_atlas`` omitted, a custom atlas keeps full TSV node order. Cortical
+    names are painted with ``plot_cortical`` and, when custom volume meshes exist, the same
+    scores are painted with ``plot_subcortical``. Passing a built-in subcortical atlas name
+    such as ``brainnetome_sc`` instead expects scores ordered as cortical regions followed
+    by that atlas's regions.
     """
     views = views or ["left_lateral", "left_medial", "right_lateral", "right_medial", "anterior", "superior"]
-    resolved_atlas = resolve_atlas_argument(atlas)
-    region_names = get_parcellation_region_names(atlas)
+    resolved_atlas = resolve_atlas_argument(atlas, mesh_subcortical=subcortical_atlas is None)
+    vminmax = _score_limits(node_scores)
 
-    if len(node_scores) != len(region_names):
-        raise ValueError(
-            f"node_scores length ({len(node_scores)}) does not match atlas regions "
-            f"({len(region_names)})."
+    if subcortical_atlas is None:
+        region_names = parcellation_region_names(resolved_atlas)
+        if len(node_scores) != len(region_names):
+            raise ValueError(
+                f"node_scores length ({len(node_scores)}) does not match atlas regions "
+                f"({len(region_names)})."
+            )
+        surface_data = {
+            name: float(score) for name, score in zip(region_names, node_scores, strict=True)
+        }
+        cortical_data = surface_data
+        subcortical_data = surface_data
+        subcortical_kwargs = resolved_atlas.subcortical_plot_kwargs()
+    else:
+        cortical_names = cortical_region_names(resolved_atlas)
+        subcortical_names = builtin_subcortical_region_names(subcortical_atlas)
+        if not subcortical_names:
+            raise ValueError(f"No subcortical regions found for atlas {subcortical_atlas!r}.")
+        expected = len(cortical_names) + len(subcortical_names)
+        if len(node_scores) != expected:
+            raise ValueError(
+                f"node_scores length ({len(node_scores)}) does not match cortical regions "
+                f"({len(cortical_names)}) plus {subcortical_atlas} regions ({len(subcortical_names)})."
+            )
+        cortical_scores = node_scores[: len(cortical_names)]
+        subcortical_scores = node_scores[len(cortical_names) :]
+        cortical_data = {
+            name: float(score) for name, score in zip(cortical_names, cortical_scores, strict=True)
+        }
+        subcortical_data = {
+            name: float(score) for name, score in zip(subcortical_names, subcortical_scores, strict=True)
+        }
+        subcortical_kwargs = {"atlas": subcortical_atlas}
+
+    _save_region_figure(
+        plot_fn=yab.plot_cortical,
+        data=cortical_data,
+        output_path=output_path,
+        title=title,
+        views=views,
+        cmap=cmap,
+        vminmax=vminmax,
+        plot_kwargs=resolved_atlas.cortical_plot_kwargs(),
+    )
+    saved_paths = [output_path]
+    if subcortical_kwargs is not None:
+        subcortical_path = _subcortical_companion_path(output_path)
+        subcortical_title = f"{title} subcortical" if title else "subcortical"
+        _save_region_figure(
+            plot_fn=yab.plot_subcortical,
+            data=subcortical_data,
+            output_path=subcortical_path,
+            title=subcortical_title,
+            views=views,
+            cmap=cmap,
+            vminmax=vminmax,
+            plot_kwargs=subcortical_kwargs,
         )
+        saved_paths.append(subcortical_path)
+    return saved_paths
 
-    surface_data = {
-        name: float(score) for name, score in zip(region_names, node_scores, strict=True)
-    }
 
+def _score_limits(node_scores: np.ndarray) -> list[float]:
+    finite = np.asarray(node_scores)[np.isfinite(node_scores)]
+    if finite.size == 0:
+        return [0.0, 1.0]
+    return [float(finite.min()), float(finite.max())]
+
+
+def _save_region_figure(
+    *,
+    plot_fn,
+    data: dict[str, float],
+    output_path: Path,
+    title: str | None,
+    views: list[str],
+    cmap: str,
+    vminmax: list[float],
+    plot_kwargs: dict[str, str],
+) -> None:
     fig, ax = plt.subplots(1, 1, figsize=(8, 6), dpi=200)
-    yab.plot_cortical(
-        data=surface_data,
+    plot_fn(
+        data=data,
         ax=ax,
         views=views,
         cmap=cmap,
-        **resolved_atlas.cortical_plot_kwargs(),
+        vminmax=vminmax,
+        **plot_kwargs,
     )
     if title:
         ax.set_title(title)

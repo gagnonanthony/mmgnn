@@ -27,7 +27,6 @@ from mmgnn.utils.utils import (
     get_model_config_help,
     infer_gae_presence_decoder_type,
     overlay_checkpoint_architecture,
-    resolve_normalization_dir,
     validate_dataset_config,
     validate_evaluation_config,
     validate_model_config,
@@ -35,6 +34,131 @@ from mmgnn.utils.utils import (
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _pearson(pred: torch.Tensor | np.ndarray, target: torch.Tensor | np.ndarray) -> float | None:
+    """Pearson correlation between a prediction column and its target.
+
+    Non-finite pairs are dropped. Returns ``None`` when fewer than two finite
+    values remain or either side has zero variance.
+    """
+    if isinstance(pred, torch.Tensor):
+        pred_np = pred.detach().float().cpu().numpy()
+    else:
+        pred_np = np.asarray(pred, dtype=np.float64)
+    if isinstance(target, torch.Tensor):
+        target_np = target.detach().float().cpu().numpy()
+    else:
+        target_np = np.asarray(target, dtype=np.float64)
+
+    pred_np = pred_np.reshape(-1)
+    target_np = target_np.reshape(-1)
+    if pred_np.shape != target_np.shape:
+        raise ValueError(
+            "Pearson inputs must have the same number of elements: "
+            f"{pred_np.size} vs {target_np.size}"
+        )
+
+    finite = np.isfinite(pred_np) & np.isfinite(target_np)
+    pred_np = pred_np[finite]
+    target_np = target_np[finite]
+    if pred_np.size < 2 or float(np.std(pred_np)) == 0.0 or float(np.std(target_np)) == 0.0:
+        return None
+
+    value = float(np.corrcoef(pred_np, target_np)[0, 1])
+    if not np.isfinite(value):
+        return None
+    return value
+
+
+def _attribute_correlations(
+    model: torch.nn.Module,
+    graphs: list[Data] | None,
+    node_feature_names: list[str],
+    edge_feature_names: list[str],
+    device: torch.device,
+) -> list[dict] | None:
+    """Per-subject Pearson correlations of reconstructed node and edge attributes.
+
+    Correlations are computed on the edges stored in ``edge_index`` and on every
+    node, one value per feature column. Missing decoders omit that block.
+    """
+    if not graphs:
+        return None
+
+    model.eval()
+    records: list[dict] = []
+    with torch.no_grad():
+        for graph in graphs:
+            graph = graph.clone().to(device, non_blocking=True)
+            edge_attr = getattr(graph, "edge_attr", None)
+            z = model.encode(
+                graph.x,
+                graph.edge_index,
+                edge_attr=edge_attr,
+                batch=getattr(graph, "batch", None),
+            )
+            record: dict = {"subject_id": str(getattr(graph, "subject_id", ""))}
+
+            if hasattr(model, "decode_nodes"):
+                x_hat = model.decode_nodes(z)
+                if x_hat is not None:
+                    target_x = graph.x
+                    if x_hat.ndim == 1:
+                        x_hat = x_hat.unsqueeze(-1)
+                    if target_x.ndim == 1:
+                        target_x = target_x.unsqueeze(-1)
+                    if x_hat.shape[-1] != len(node_feature_names):
+                        raise ValueError(
+                            f"node feature name count ({len(node_feature_names)}) does not match "
+                            f"decoded node width ({x_hat.shape[-1]})"
+                        )
+                    record["node_attr"] = {
+                        name: _pearson(x_hat[:, idx], target_x[:, idx])
+                        for idx, name in enumerate(node_feature_names)
+                    }
+
+            if edge_attr is not None and hasattr(model, "decode_edge_attrs"):
+                edge_hat = model.decode_edge_attrs(z, graph.edge_index)
+                if edge_hat is not None:
+                    if edge_hat.ndim == 1:
+                        edge_hat = edge_hat.unsqueeze(-1)
+                    if edge_attr.ndim == 1:
+                        edge_attr = edge_attr.unsqueeze(-1)
+                    if edge_hat.shape[-1] != len(edge_feature_names):
+                        raise ValueError(
+                            f"edge feature name count ({len(edge_feature_names)}) does not match "
+                            f"decoded edge width ({edge_hat.shape[-1]})"
+                        )
+                    record["edge_attr"] = {
+                        name: _pearson(edge_hat[:, idx], edge_attr[:, idx])
+                        for idx, name in enumerate(edge_feature_names)
+                    }
+
+            records.append(record)
+    return records
+
+
+def _log_mean_correlations(split_label: str, records: list[dict] | None) -> None:
+    """Log the mean per-feature Pearson correlation across subjects in a split."""
+    if not records:
+        return
+    for kind in ("node_attr", "edge_attr"):
+        values_by_feature: dict[str, list[float]] = {}
+        for record in records:
+            for name, value in record.get(kind, {}).items():
+                if value is None:
+                    continue
+                values_by_feature.setdefault(name, []).append(float(value))
+        for name, values in values_by_feature.items():
+            logging.info(
+                "%s %s Pearson %s: mean=%.4f (n=%d)",
+                split_label,
+                kind,
+                name,
+                float(np.mean(values)),
+                len(values),
+            )
 
 
 def argparser() -> argparse.ArgumentParser:
@@ -95,6 +219,12 @@ def argparser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--refit_normalizer",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="If set, will refit the normalizer on the training data.",
+    )
+    parser.add_argument(   
         "--output_dir",
         type=str,
         default=None,
@@ -240,13 +370,27 @@ def main() -> None:
 
     normalizer = None
     if model_config["normalize_data"]:
-        normalizer_path = checkpoint_dir / "normalization_stats.json"
-        normalizer = NormalizationStats.load(normalizer_path)
-        train_data = [normalizer.transform(data) for data in train_data]
-        if val_data is not None:
-            val_data = [normalizer.transform(data) for data in val_data]
-        if test_data is not None:
-            test_data = [normalizer.transform(data) for data in test_data]
+        if args.refit_normalizer:
+            normalizer = NormalizationStats().fit(
+                train_data,
+                normalize_nodes=model_config["normalize_nodes"],
+                normalize_edges=model_config["normalize_edges"],
+                normalize_edge_weights=model_config["normalize_edge_weights"],
+            )
+            train_data = [normalizer.transform(data) for data in train_data]
+            if val_data is not None:
+                val_data = [normalizer.transform(data) for data in val_data]
+            if test_data is not None:
+                test_data = [normalizer.transform(data) for data in test_data]
+            normalizer.save(output_dir / "normalization_stats.json")
+        else:
+            normalizer_path = checkpoint_dir / "normalization_stats.json"
+            normalizer = NormalizationStats.load(normalizer_path)
+            train_data = [normalizer.transform(data) for data in train_data]
+            if val_data is not None:
+                val_data = [normalizer.transform(data) for data in val_data]
+            if test_data is not None:
+                test_data = [normalizer.transform(data) for data in test_data]
 
     batch_size = model_config["batch_size"]
     train_loader = DataLoader(train_data, batch_size=batch_size, shuffle=False)
@@ -512,6 +656,30 @@ def main() -> None:
             test_results.get("edge_attr_loss", float("nan")),
         )
 
+    reference_graph = next(
+        (graph for split in (train_data, val_data, test_data) if split for graph in split),
+        None,
+    )
+    if reference_graph is None:
+        attribute_correlations = {"train": None, "val": None, "test": None}
+    else:
+        node_feature_names = list(model_config["node_feature_keys"])
+        edge_feature_names = _feature_names_for_sample(reference_graph)
+        attribute_correlations = {
+            "train": _attribute_correlations(
+                trainer.model, train_data, node_feature_names, edge_feature_names, resolved_device
+            ),
+            "val": _attribute_correlations(
+                trainer.model, val_data, node_feature_names, edge_feature_names, resolved_device
+            ),
+            "test": _attribute_correlations(
+                trainer.model, test_data, node_feature_names, edge_feature_names, resolved_device
+            ),
+        }
+    _log_mean_correlations("Train", attribute_correlations["train"])
+    _log_mean_correlations("Validation", attribute_correlations["val"])
+    _log_mean_correlations("Test", attribute_correlations["test"])
+
     metrics = {
         "checkpoint_path": str(checkpoint_path),
         "edge_presence_decoder_type": inferred_presence_decoder_type,
@@ -522,6 +690,11 @@ def main() -> None:
     with open(output_dir / "evaluation_metrics.json", "w", encoding="utf-8") as f:
         json.dump(metrics, f, indent=4)
     logging.info("Saved evaluation metrics to %s", output_dir / "evaluation_metrics.json")
+
+    correlations_path = output_dir / "attribute_correlations.json"
+    with correlations_path.open("w", encoding="utf-8") as f:
+        json.dump(attribute_correlations, f, indent=4)
+    logging.info("Saved per-subject attribute correlations to %s", correlations_path)
 
 if __name__ == "__main__":
     main()

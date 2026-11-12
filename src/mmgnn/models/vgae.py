@@ -26,7 +26,7 @@ class VGAE(GAE):
         self,
         encoder: Encoder,
         *,
-        kl_weight: float = 1.0,
+        kl_weight: float = 1e-3,
         edge_presence_decoder_type: str = "inner_product",
         edge_attr_out_dim: int | None = None,
         edge_attr_decoder_type: str = "mlp",
