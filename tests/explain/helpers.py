@@ -70,3 +70,37 @@ def make_graph(
     data = Data(x=x, edge_index=edge_index, edge_attr=edge_attr, num_nodes=num_nodes)
     data.subject_id = subject_id
     return data
+
+
+class EncodeStub(torch.nn.Module):
+    """Sim a GAE-like encoder that returns a fixed latent space."""
+    def __init__(self, z: torch.Tensor, *, require_edge_attr: bool = True) -> None:
+        super().__init__()
+        self.encoder = FakeEncoder(int(z.shape[1]))
+        self.register_buffer("z", z.clone())
+        self.require_edge_attr = require_edge_attr
+        self.last_edge_attr = None
+
+    def encode(self, x, edge_index, edge_attr=None, batch=None):
+        if self.require_edge_attr and edge_attr is None:
+            raise ValueError("edge attributes are required")
+        self.last_edge_attr = edge_attr
+        return self.z
+
+
+class EncodeStatsStub(torch.nn.Module):
+    """Sim a GAE-like encoder that returns a fixed latent space and log variance."""
+    def __init__(self, mu: torch.Tensor, logvar: torch.Tensor | None = None):
+        super().__init__()
+        self.encoder = FakeEncoder(int(mu.shape[1]))
+        self.register_buffer("mu", mu.clone())
+        if logvar is None:
+            logvar = torch.zeros_like(mu)
+        self.register_buffer("logvar", logvar.clone())
+
+    def encode_stats(self, x, edge_index, edge_attr=None, batch=None):
+        return self.mu, self.logvar
+
+    def encode(self, x, edge_index, edge_attr=None, batch=None):
+        # Returning something different to catch any unexpected calls
+        return self.mu + 999.0

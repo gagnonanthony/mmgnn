@@ -107,7 +107,7 @@ The output directory contains:
 - the resolved configuration files
 - `reconstruction_maps/`, when artifact export is enabled
 
-If `--output_dir` is omitted, results are written to the parent of the training run directory. `--checkpoint_dir` should point to the directory that contains `normalization_stats.json` when that file is not resolved from the checkpoint path. Pass `--refit_normalizer` to re-estimate standardization statistics on the training split instead of loading the saved values.
+If `--output_dir` is omitted, results are written to the parent of the training run directory. `--checkpoint_dir` should point to the directory that contains `normalization_stats.json` when that file is not resolved from the checkpoint path. Pass `--refit_normalizer` to re-estimate standardization statistics on the supplied subjects instead of loading the saved values.
 
 ## Inference
 
@@ -129,4 +129,30 @@ inference \
 - `subjects/<id>/node_embeddings.npy`, the latent vector of each node
 - for a variational checkpoint, `subjects/<id>/node_logvar.npy` and `subjects/<id>/node_sigma.npy`
 
-`--checkpoint_dir` has the same role as in evaluation: it locates `normalization_stats.json` when the file is not found beside the checkpoint or in the training run directory.
+`--checkpoint_dir` has the same role as in evaluation: it locates `normalization_stats.json` when the file is not found beside the checkpoint or in the training run directory. Pass `--refit_normalizer` to re-estimate standardization statistics on the supplied subjects instead of loading the saved values.
+
+## Integrated gradients
+
+Attribute selected node latent dimensions to input node features, edge objects, and edge-attribute channels with integrated gradients (IG). Node features and edge presence use PyTorch Geometric's `CaptumExplainer` with Captum IG; per-channel edge attributes use Captum IG directly. Attribution targets the **mean latent score** across nodes (equivalent to averaging per-node IG; reported as `signed_mean_over_targets`). After z-scoring, the IG baseline is zero (cohort mean).
+
+```bash
+igradient \
+  --dataset_config configs/dataset.json \
+  --model_config configs/model.json \
+  --checkpoint_path runs/exp1/checkpoints/checkpoint_epoch_40.pt \
+  --subjects_file splits/test.txt \
+  --output_dir runs/exp1/igradient \
+  --dimensions 0,3,7 \
+  --ig_steps 32 \
+  --verbose
+```
+
+`--dimensions` accepts space- or comma-separated latent indices (for example `0 1 2` or `0,1,2`). `--ig_steps` defaults to 32 and must be at least 2. `--checkpoint_dir` resolves `normalization_stats.json` the same way as inference. `--refit_normalizer` re-estimates standardization on the listed subjects for this run only; those refit statistics are not written to disk.
+
+The output directory contains:
+
+- `dataset_config.json`, `model_config.json`, and `igradient_config.json`
+- `channel_importance.csv`, cohort-mean channel importance per requested dimension
+- `igradient_metadata.json` and `subject_summaries.json`
+- `subjects/<id>/dims.json` and `subjects/<id>/summary.json`
+- `subjects/<id>/dim_XX/node_feature_ig_mean.npy`, `edge_object_ig_mean.npy`, `edge_attr_ig_mean.npy`, and `metadata.json`

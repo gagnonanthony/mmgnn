@@ -80,6 +80,12 @@ def argparser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--refit_normalizer",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="If set, will refit the normalizer on the current subjects.",
+    )
+    parser.add_argument(
         "--output_dir",
         type=str,
         required=True,
@@ -117,12 +123,6 @@ def main() -> None:
     if not subjects_file.exists():
         raise FileNotFoundError(f"Subjects file not found: {subjects_file}")
 
-    if model_config["normalize_data"]:
-        checkpoint_dir = resolve_normalization_dir(checkpoint_path, args.checkpoint_dir)
-    else:
-        checkpoint_dir = (
-            Path(args.checkpoint_dir) if args.checkpoint_dir is not None else checkpoint_path.parent.parent
-        )
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -148,11 +148,24 @@ def main() -> None:
     dataset = feature_selector.subset_dataset()
 
     graphs = select_graphs(dataset, subject_ids)
+    normalizer = None
     if model_config["normalize_data"]:
-        normalizer_path = checkpoint_dir / "normalization_stats.json"
-        normalizer = NormalizationStats.load(normalizer_path)
-        graphs = [normalizer.transform(graph) for graph in graphs]
-        logging.info("Applied normalization statistics from %s", normalizer_path)
+        if args.refit_normalizer:
+            logging.info("Refitting normalization statistics on current subjects.")
+            normalizer = NormalizationStats().fit(
+                graphs,
+                normalize_nodes=model_config["normalize_nodes"],
+                normalize_edges=model_config["normalize_edges"],
+                normalize_edge_weights=model_config["normalize_edge_weights"]
+            )
+            graphs = [normalizer.transform(graph) for graph in graphs]
+            normalizer.save(output_dir / "normalization_stats.json")
+        else:
+            checkpoint_dir = resolve_normalization_dir(checkpoint_path, args.checkpoint_dir)
+            normalizer_path = checkpoint_dir / "normalization_stats.json"
+            normalizer = NormalizationStats.load(normalizer_path)
+            graphs = [normalizer.transform(graph) for graph in graphs]
+            logging.info("Applied normalization statistics from %s", normalizer_path)
 
     sample_graph = graphs[0]
     num_node_features = sample_graph.x.size(-1)
@@ -214,6 +227,7 @@ def main() -> None:
     metadata: dict[str, Any] = {
         "checkpoint_path": str(checkpoint_path),
         "subjects_file": str(subjects_file),
+        "refit_normalizer": bool(args.refit_normalizer),
         "num_subjects": len(produced_subject_ids),
         "embedding_dim": int(embeddings.shape[1]),
         "node_embedding_dim": int(next(iter(node_embeddings_by_subject.values())).shape[1]),

@@ -602,6 +602,8 @@ def main() -> None:
                 save_path=reconstruction_dir / f"{subject_name}_edge_presence_probability.png",
                 cmap="magma",
             )
+            # Save the matrix a file.
+            np.save(reconstruction_dir / f"{subject_name}_edge_presence_probability.npy", presence_prob_matrix)
 
             for metric_name in feature_names:
                 plot_connectivity_triptych(
@@ -613,6 +615,10 @@ def main() -> None:
                     ),
                     save_path=reconstruction_dir / f"{subject_name}_{metric_name}_masked_triptych.png",
                 )
+                # Save the matrix a file.
+                np.save(reconstruction_dir / f"{subject_name}_{metric_name}_reconstructed_masked.npy", masked_reconstructed_matrices[metric_name])
+                np.save(reconstruction_dir / f"{subject_name}_{metric_name}_empirical.npy", empirical_matrices[metric_name])
+                np.save(reconstruction_dir / f"{subject_name}_{metric_name}_reconstructed.npy", reconstructed_matrices[metric_name])
 
         logging.info("Saved reconstruction artifacts to %s", reconstruction_dir)
 

@@ -289,3 +289,41 @@ class TestPrepareGraphsForExplanation:
             torch.testing.assert_close(normalized_graph.x, expected.x)
             torch.testing.assert_close(normalized_graph.edge_attr, expected.edge_attr)
             torch.testing.assert_close(normalized_graph.edge_weight, expected.edge_weight)
+
+    def test_refit_normalizer_transforms_without_saving(
+        self, tmp_path: Path, brain_graph_fixture: dict
+    ):
+        cache_dir = tmp_path / "cache"
+        dataset_config, raw_model_config = _explanation_configs(
+            brain_graph_fixture,
+            cache_dir,
+            normalize_data=False,
+        )
+        _, _, raw_graphs = prepare_graphs_for_explanation(
+            dataset_config=dataset_config,
+            model_config=raw_model_config,
+            checkpoint_dir=tmp_path,
+            subject_ids=["sub-002", "sub-001"],
+        )
+        expected_normalizer = NormalizationStats().fit(raw_graphs)
+
+        _, normalized_model_config = _explanation_configs(
+            brain_graph_fixture,
+            cache_dir,
+            normalize_data=True,
+        )
+        _, _, refit_graphs = prepare_graphs_for_explanation(
+            dataset_config=dataset_config,
+            model_config=normalized_model_config,
+            checkpoint_dir=tmp_path,
+            subject_ids=["sub-002", "sub-001"],
+            refit_normalizer=True,
+        )
+
+        assert not (tmp_path / "normalization_stats.json").exists()
+        assert [graph.subject_id for graph in refit_graphs] == ["sub-002", "sub-001"]
+        for raw_graph, refit_graph in zip(raw_graphs, refit_graphs):
+            expected = expected_normalizer.transform(raw_graph)
+            torch.testing.assert_close(refit_graph.x, expected.x)
+            torch.testing.assert_close(refit_graph.edge_attr, expected.edge_attr)
+            torch.testing.assert_close(refit_graph.edge_weight, expected.edge_weight)

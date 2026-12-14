@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Mapping, Any
 
 import torch
+from torch_geometric.data import Data
 from mmgnn.data import BrainGraphDataset
 from mmgnn.data.dataset import _require_primary_edge_attribute
 from mmgnn.models import Encoder, GAE
@@ -522,3 +523,12 @@ def resolve_normalization_dir(checkpoint_path: Path, checkpoint_dir: str | Path 
     if len(found) == 1:
         return found[0]
     return checkpoint_path.parent.parent
+
+
+def _batch_subject_ids(batch: Data) -> list[str]:
+    subject_ids = batch.subject_id
+    if isinstance(subject_ids, str):
+        return [subject_ids]
+    if isinstance(subject_ids, (list, tuple)):
+        return [str(subject_id) for subject_id in subject_ids]
+    return [str(subject_ids)]

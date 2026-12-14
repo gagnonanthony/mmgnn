@@ -157,8 +157,21 @@ def prepare_graphs_for_explanation(
     model_config: Mapping[str, Any],
     checkpoint_dir: Path,
     subject_ids: list[str],
+    refit_normalizer: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], list[Data]]:
-    """Load dataset and return graphs subset with feature selection + optional normalization applied."""
+    """Load dataset and return graphs subset with feature selection + optional normalization applied.
+    If refit_normalizer is True, will refit the normalizer on the current subjects.
+
+    Args:
+        dataset_config: Dataset configuration dictionary.
+        model_config: Model configuration dictionary.
+        checkpoint_dir: Directory containing the checkpoint.
+        subject_ids: List of subject IDs to load.
+        refit_normalizer: If True, will refit the normalizer on the current subjects.
+
+    Returns:
+        Tuple containing the dataset configuration, validated model configuration, and list of graphs.
+    """
     dataset_kwargs = validate_dataset_config(dataset_config)
     validated_model_config = validate_model_config(model_config)
 
@@ -172,8 +185,19 @@ def prepare_graphs_for_explanation(
 
     graphs = select_graphs(dataset, subject_ids)
     if validated_model_config["normalize_data"]:
-        normalizer_path = checkpoint_dir / "normalization_stats.json"
-        normalizer = NormalizationStats.load(normalizer_path)
-        graphs = [normalizer.transform(graph) for graph in graphs]
+        if refit_normalizer:
+            logging.info("Refitting normalization statistics on current subjects.")
+            normalizer = NormalizationStats().fit(
+                graphs,
+                normalize_nodes=validated_model_config["normalize_nodes"],
+                normalize_edges=validated_model_config["normalize_edges"],
+                normalize_edge_weights=validated_model_config["normalize_edge_weights"]
+            )
+            graphs = [normalizer.transform(graph) for graph in graphs]
+        else:
+            normalizer_path = checkpoint_dir / "normalization_stats.json"
+            normalizer = NormalizationStats.load(normalizer_path)
+            graphs = [normalizer.transform(graph) for graph in graphs]
+            logging.info("Applied normalization statistics from %s", normalizer_path)
 
     return dataset_kwargs, validated_model_config, graphs

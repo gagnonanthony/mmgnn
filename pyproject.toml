@@ -1,6 +1,6 @@
 [project]
 name = "mmgnn"
-version = "0.1.0-dev.7"
+version = "0.1.0-dev.14"
 description = "Multimodal graph neural networks for brain connectivity analysis"
 readme = "README.md"
 authors = [
@@ -23,7 +23,8 @@ dependencies = [
     "scipy>=1.7.0",
     "seaborn>=0.13.2",
     "coloredlogs>=15.0.1",
-    "yabplot>=0.5.1"
+    "yabplot>=0.5.1",
+    "captum>=0.9.0",
 ]
 
 [dependency-groups]
@@ -44,6 +45,8 @@ evaluate = "mmgnn.cli.evaluate:main"
 inference = "mmgnn.cli.inference:main"
 ablate = "mmgnn.cli.ablate:main"
 visualize = "mmgnn.cli.visualize:main"
+uncertainty = "mmgnn.cli.uncertainty:main"
+igradient = "mmgnn.cli.igradient:main"
 
 [build-system]
 requires = ["uv_build>=0.8.13,<0.9.0"]

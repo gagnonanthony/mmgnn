@@ -9,14 +9,7 @@ import torch
 from torch_geometric.data import Data
 from torch_geometric.loader import DataLoader
 
-
-def _batch_subject_ids(batch: Data) -> list[str]:
-    subject_ids = batch.subject_id
-    if isinstance(subject_ids, str):
-        return [subject_ids]
-    if isinstance(subject_ids, (list, tuple)):
-        return [str(subject_id) for subject_id in subject_ids]
-    return [str(subject_ids)]
+from mmgnn.utils.utils import _batch_subject_ids
 
 
 def _node_embeddings_from_latents(latents: torch.Tensor, _graph: Data) -> np.ndarray:
